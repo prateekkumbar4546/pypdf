@@ -974,6 +974,11 @@ class PdfReader(PdfDocCommon):
                 if any(
                     line.strip().endswith(tr) for tr in (b"%%EO", b"%%E", b"%%", b"%")
                 ):
+                    if self._find_complete_eof_marker_before_truncated(stream, line):
+                        # Extra bytes after a complete %%EOF merely end
+                        # like a truncated marker (#4644); the complete
+                        # marker above them closes the last revision.
+                        break
                     # Consider the file as truncated while
                     # having enough confidence to carry on.
                     logger_warning("EOF marker seems truncated", source=__name__)
@@ -991,6 +996,66 @@ class PdfReader(PdfDocCommon):
                 logger_warning("EOF marker not found", source=__name__)
             end_position = stream.tell()
             line = read_previous_line(stream)
+
+    def _find_complete_eof_marker_before_truncated(
+        self, stream: StreamType, truncated_line: bytes
+    ) -> bool:
+        """
+        Look for a complete ``%%EOF`` above a truncated-looking last line.
+
+        Extra bytes appended after a complete ``%%EOF`` may end with a line
+        such as ``%``, which otherwise looks like a truncated EOF marker
+        (#4644). Such a line is only a genuine truncated marker when it
+        directly follows, or is glued to, its ``startxref`` offset; in that
+        case, and when no complete marker is found above it, the stream is
+        restored to the truncated line and ``False`` is returned. Otherwise
+        the stream is left positioned as if the complete marker were the
+        last line, as
+        expected by :meth:`_find_startxref_pos`, and ``True`` is returned.
+
+        The backward scan is bounded like the other startxref recovery
+        scans so that a crafted file cannot trigger an unbounded scan.
+        """
+        stripped = truncated_line.strip()
+        for suffix in (b"%%EO", b"%%E", b"%%", b"%"):
+            if stripped.endswith(suffix):
+                prefix = stripped[: -len(suffix)].strip()
+                break
+        else:  # pragma: no cover - the caller only passes truncated lines
+            prefix = b""
+        if prefix:
+            # The offset is glued to the truncated marker, for example
+            # ``256%%EO`` or ``startxref 256%%EO``.
+            value = prefix[9:].strip() if prefix.startswith(b"startxref") else prefix
+            if self._is_valid_startxref_value(value):
+                return False
+        truncated_position = stream.tell()
+        previous_line = b""
+        for index in range(self._MAX_STARTXREF_RECOVERY_LINES):
+            if stream.tell() <= 0:
+                break
+            try:
+                line = read_previous_line(stream)
+            except PdfStreamError:
+                break
+            if line.lstrip(WHITESPACES_AS_BYTES).startswith(b"%%EOF"):
+                return True
+            if index == 0:
+                # ``startxref`` and its offset share the line directly
+                # above the truncated marker.
+                if line.startswith(b"startxref") and self._is_valid_startxref_value(
+                    line[9:].strip()
+                ):
+                    break
+            elif line.startswith(b"startxref") and self._is_valid_startxref_value(
+                previous_line.strip()
+            ):
+                # The offset line directly above the truncated marker
+                # belongs to this ``startxref`` keyword.
+                break
+            previous_line = line
+        stream.seek(truncated_position)
+        return False
 
     def _find_startxref_pos(self, stream: StreamType) -> int:
         """

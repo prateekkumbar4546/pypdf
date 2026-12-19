@@ -615,6 +615,77 @@ def test_duplicate_eof_markers_without_startxref(pdf_data):
 
 
 @pytest.mark.parametrize(
+    ("strip_trailing_newline", "suffix"),
+    [
+        (False, b"%PDF-1.4\r\n%\xe2\xe3\xcf\xd3\r\n%"),
+        (True, b"%PDF-1.4\r\n%\xe2\xe3\xcf\xd3\r\n%"),
+        (False, b"x\r\n%"),
+        (False, b"\r\n%"),
+        (False, b"\r\nhello\r\n"),
+        (False, b"hello\n%%EO"),
+    ],
+    ids=[
+        "appended-header",
+        "appended-header-glued-to-eof",
+        "junk-line-before-percent",
+        "percent-on-own-line",
+        "junk-lines",
+        "junk-before-truncated-marker",
+    ],
+)
+@pytest.mark.parametrize("strict", [False, True])
+def test_trailing_bytes_ending_like_truncated_eof(
+    caplog, strip_trailing_newline, suffix, strict
+):
+    """Extra bytes after %%EOF ending in % do not hide the marker (#4644)."""
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    buffer = BytesIO()
+    writer.write(buffer)
+    data = buffer.getvalue()
+    expected = PdfReader(BytesIO(data))._startxref
+    if strip_trailing_newline:
+        data = data.rstrip(b"\n")
+
+    caplog.clear()
+    reader = PdfReader(BytesIO(data + suffix), strict=strict)
+    assert len(reader.pages) == 1
+    assert reader._startxref == expected
+    assert normalize_warnings(caplog.text) == [""]
+
+
+@pytest.mark.parametrize("truncated_bytes", [1, 2, 3, 4])
+@pytest.mark.parametrize("strict", [False, True])
+def test_genuinely_truncated_eof_marker(caplog, truncated_bytes, strict):
+    """A truncated %%EOF below its startxref offset is still used (#2853)."""
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    buffer = BytesIO()
+    writer.write(buffer)
+    data = buffer.getvalue()
+    expected = PdfReader(BytesIO(data))._startxref
+
+    caplog.clear()
+    reader = PdfReader(
+        BytesIO(data.rstrip(b"\n")[:-truncated_bytes]), strict=strict
+    )
+    assert len(reader.pages) == 1
+    assert reader._startxref == expected
+    assert "EOF marker seems truncated" in caplog.text
+
+
+def test_trailing_percent_beyond_eof_scan_limit():
+    """The search for a complete %%EOF above trailing bytes is bounded."""
+    writer = PdfWriter()
+    writer.add_blank_page(200, 200)
+    buffer = BytesIO()
+    writer.write(buffer)
+    suffix = b"x\n" * (PdfReader._MAX_STARTXREF_RECOVERY_LINES + 10) + b"%"
+    with pytest.raises(PdfReadError, match="startxref not found"):
+        PdfReader(BytesIO(buffer.getvalue() + suffix))
+
+
+@pytest.mark.parametrize(
     ("after_startxref", "before_marker", "after_marker", "expected_warnings"),
     [
         pytest.param(
